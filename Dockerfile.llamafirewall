@@ -1,0 +1,14 @@
+FROM python:3.11.14-slim-trixie
+WORKDIR /app
+
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+      torch==2.4.1 \
+    && pip install --no-cache-dir \
+      llamafirewall==1.0.3 \
+      transformers==4.51.3 \
+      huggingface-hub==0.30.2
+
+COPY common.py /app/common.py
+COPY llama_firewall_service /app/llama_firewall_service
+ENV PYTHONUNBUFFERED=1
+CMD ["python", "-m", "llama_firewall_service.app"]

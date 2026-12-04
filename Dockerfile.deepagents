@@ -1,0 +1,10 @@
+FROM python:3.12.14-slim-trixie
+WORKDIR /app
+COPY vendor/deepagents-linux-0.7.14 /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels \
+    deepagents==0.7.14 langchain-openai==1.6.2 \
+    && rm -rf /wheels
+COPY common.py /app/common.py
+COPY deep_agents_app /app/deep_agents_app
+ENV PYTHONUNBUFFERED=1
+CMD ["python", "-m", "deep_agents_app.app"]

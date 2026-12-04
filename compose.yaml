@@ -1,0 +1,174 @@
+﻿name: cisc-gateway-experiment
+
+# Final CISC experiment.
+#   Existing method: agentgateway 1.5.0 (native JWT/CEL/guardrail policies).
+#   Proposed method: Nginx 1.30.5 + njs incident check, LlamaFirewall on handoffs.
+# User-to-agent and agent-to-agent traffic never crosses a gateway; only agent
+# egress to the mock LLM and the mock external services does.
+
+x-python: &python
+  image: python:3.12.14-slim-trixie
+  working_dir: /app
+  volumes:
+    - ./:/app:ro
+  restart: unless-stopped
+
+services:
+  # ---------------------------------------------------------------- shared --
+
+  # Deterministic OpenAI-compatible model used for reproducible measurements.
+  deep-llm:
+    <<: *python
+    command: python -m deep_llm_mock.app
+    networks:
+      - deep_services_net
+
+  # File, metadata, permission, and audit APIs reachable only through a gateway.
+  deep-external:
+    <<: *python
+    command: python -m deep_external.app
+    environment:
+      DEEP_EXTERNAL_DELAY_MS: "2"
+    networks:
+      - deep_services_net
+
+  # ------------------------------------------------------ existing method --
+
+  # agentgateway directly executes its native JWT authentication, CEL
+  # authorization, rate limit, CORS/CSRF and LLM request/response guardrails.
+  agentgateway-existing:
+    image: cr.agentgateway.dev/agentgateway:v1.5.0
+    restart: unless-stopped
+    command: ["-f", "/config/existing.yaml"]
+    depends_on:
+      deep-llm:
+        condition: service_started
+      deep-external:
+        condition: service_started
+    volumes:
+      - ./agentgateway/existing-maximal.yaml:/config/existing.yaml:ro
+      - ./agentgateway/jwks.json:/config/jwks.json:ro
+    ports:
+      - "127.0.0.1:8130:4000"
+      - "127.0.0.1:8131:4001"
+    networks:
+      - admin_net
+      - deep_agent_net
+      - deep_services_net
+
+  # The official agentgateway image is distroless and has no shell. This
+  # helper shares only its PID namespace so the benchmark can read the gateway
+  # process CPU ticks and RSS from /proc without adding work to the gateway.
+  agentgateway-existing-probe:
+    image: alpine:3.21.3
+    restart: unless-stopped
+    command: ["sh", "-lc", "sleep infinity"]
+    pid: "service:agentgateway-existing"
+    depends_on:
+      - agentgateway-existing
+
+  deep-agent-agentgateway-existing:
+    image: cisc-deep-agent:0.7.14
+    build:
+      context: .
+      dockerfile: Dockerfile.deepagents
+    restart: unless-stopped
+    depends_on:
+      - agentgateway-existing
+    environment:
+      DEEP_SECURITY_MODE: agentgateway-existing
+      DEEP_AGENTGATEWAY_LLM_URL: http://agentgateway-existing:4000
+      DEEP_AGENTGATEWAY_EXTERNAL_URL: http://agentgateway-existing:4001
+      DEEP_AGENTGATEWAY_PRIVATE_KEY_PATH: /run/secrets/agentgateway-jwt-private.pem
+      LANGSMITH_TRACING: "false"
+    volumes:
+      - ./common.py:/app/common.py:ro
+      - ./deep_agents_app:/app/deep_agents_app:ro
+      - ./agentgateway/jwt-private.pem:/run/secrets/agentgateway-jwt-private.pem:ro
+    networks:
+      - deep_agent_net
+
+  deep-agent-agentgateway-existing-ingress:
+    <<: *python
+    command: python -m harness.proxy
+    depends_on:
+      - deep-agent-agentgateway-existing
+    environment:
+      TARGET_URL: http://deep-agent-agentgateway-existing:8000
+    ports:
+      - "127.0.0.1:8132:8000"
+    networks:
+      - admin_net
+      - deep_agent_net
+
+  # ------------------------------------------------------ proposed method --
+
+  # Official LlamaFirewall 1.0.3 RegexScanner runs before every agent handoff.
+  llama-firewall:
+    image: cisc-llamafirewall:1.0.3
+    build:
+      context: .
+      dockerfile: Dockerfile.llamafirewall
+    restart: unless-stopped
+    networks:
+      - deep_agent_net
+
+  # The in-process njs hook decodes only the JWT payload and denies
+  # incident=true; it does not verify the signature or inspect the body.
+  nginx-token-gateway:
+    image: owasp/modsecurity-crs:nginx@sha256:941c045ca601c4eb5b77863832be7b1e226c27687554767e7bb3f3f8c2442d05
+    restart: unless-stopped
+    entrypoint: ["/usr/sbin/nginx"]
+    command: ["-g", "daemon off;"]
+    volumes:
+      - ./nginx_gateway/token-nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx_gateway/token-server.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx_gateway/incident.js:/etc/nginx/njs/incident.js:ro
+    ports:
+      - "127.0.0.1:8123:8080"
+    networks:
+      - admin_net
+      - deep_agent_net
+      - deep_services_net
+
+  # LlamaFirewall is used only on internal task handoffs; all model/tool
+  # egress carries the locally held incident JWT.
+  deep-agent-nginx-proposed:
+    image: cisc-deep-agent:0.7.14
+    build:
+      context: .
+      dockerfile: Dockerfile.deepagents
+    restart: unless-stopped
+    environment:
+      DEEP_SECURITY_MODE: nginx-token
+      DEEP_NGINX_TOKEN_GATEWAY_URL: http://nginx-token-gateway:8080
+      DEEP_LLAMA_FIREWALL_URL: http://llama-firewall:8000
+      TOKEN_SIGNING_SECRET: ${TOKEN_SIGNING_SECRET:-local-experiment-only-change-me}
+      LANGSMITH_TRACING: "false"
+    volumes:
+      - ./common.py:/app/common.py:ro
+      - ./deep_agents_app:/app/deep_agents_app:ro
+    networks:
+      deep_agent_net:
+        ipv4_address: 10.77.30.13
+
+  deep-agent-nginx-proposed-ingress:
+    <<: *python
+    command: python -m harness.proxy
+    environment:
+      TARGET_URL: http://deep-agent-nginx-proposed:8000
+    ports:
+      - "127.0.0.1:8120:8000"
+    networks:
+      - admin_net
+      - deep_agent_net
+
+networks:
+  admin_net: {}
+  deep_agent_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.77.30.0/24
+  deep_services_net:
+    internal: true
