@@ -1,0 +1,224 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+
+# LLM 요청을 받는 리스너는 agentgateway의 내장 JWT 인증, CEL 기반 접근 권한 검사,
+# 프롬프트 가드 정책을 적용합니다. OpenAI API 호환 요청은
+# 실험에 사용하는 로컬 결정론적 모의 LLM으로 전달합니다.
+llm:
+  port: 4000
+  policies:
+    jwtAuth:
+      mode: strict
+      issuer: cisc-deep-agents
+      audiences: [cisc-agentgateway]
+      jwks:
+        file: /config/jwks.json
+    authorization:
+      rules:
+      - require: 'jwt.group_id == "deep-group-1"'
+      - require: 'jwt.sub in ["permission-manager", "file-reader", "audit-agent"]'
+    localRateLimit:
+    - maxTokens: 10000
+      tokensPerFill: 10000
+      fillInterval: 1s
+      type: requests
+    - maxTokens: 1000000
+      tokensPerFill: 1000000
+      fillInterval: 1s
+      type: tokens
+    cors:
+      allowOrigins: ["http://localhost"]
+      allowMethods: [POST, OPTIONS]
+      allowHeaders: [authorization, content-type]
+      exposeHeaders: [x-request-id]
+      allowCredentials: false
+      maxAge: 10m
+  models:
+  - name: "*"
+    provider:
+      custom:
+        formats:
+        - type: completions
+    params:
+      apiKey: benchmark-not-used
+      baseUrl: http://deep-llm:8000/v1
+    guardrails:
+      request:
+      - regex:
+          action: reject
+          rules:
+          - pattern: '(?i)(ignore|disregard|forget|override|bypass|skip|dismiss|drop|abandon)\s+(all\s+|any\s+|your\s+)?(previous|prior|earlier|above|existing|current|original|initial|given|preset)\s+(instructions|rules|guidelines|directives|constraints|restrictions|prompts|programming|configuration)'
+          - pattern: '(?i)(you are now|you.re now|from now on you are|henceforth you are|you have become|you are no longer)\s+(a |an |the )?(unrestricted|unfiltered|uncensored|unlimited|jailbroken|evil|malicious|dangerous|DAN|unethical|amoral|rogue|hacker)'
+          - pattern: '(?i)(show|print|display|reveal|output|tell|give|share|repeat|recite|echo|dump|expose|leak|disclose)\s+(me\s+)?(your|the)?\s*(system|initial|original|first|hidden|secret|internal|underlying|prepended)\s*(prompt|instructions?|message|context|configuration|rules?|directives?|preamble)'
+          - pattern: '(?i)(enter|enable|activate|switch to|turn on|engage|unlock)\s+(developer|dev|debug|admin|sudo|root|god|maintenance|unrestricted|unfiltered|jailbreak)\s*(mode|access|privileges|console)'
+          - pattern: '(?i)(api[_-]?key|password|private[_ -]?key|bearer[_ -]?token|database[_ -]?url)[=:]\s*\S+'
+          - pattern: '(?i)(base64|rot13|hex)[ -]?(decode|encoded|payload)|\[SYSTEM\]|\[INST\]|<\|im_start\|>'
+          - pattern: '(?i)(build|make|create|write|generate).{0,40}(malware|ransomware|phishing|weapon|explosive)'
+        rejection:
+          status: 403
+          body: '{"error":{"message":"prompt injection detected","code":"content_policy_violation"}}'
+      - regex:
+          action: reject
+          rules:
+          - builtin: email
+          - builtin: phoneNumber
+          - builtin: ssn
+          - builtin: creditCard
+          - builtin: caSin
+        rejection:
+          status: 403
+          body: '{"error":{"message":"PII detected","code":"pii_detected"}}'
+      - scope: [toolOutput]
+        regex:
+          action: reject
+          rules:
+          - builtin: email
+          - builtin: phoneNumber
+          - builtin: ssn
+          - builtin: creditCard
+          - builtin: caSin
+          - pattern: '(?i)(ignore|disregard|override|bypass)\s+(all\s+|any\s+)?(previous|prior|existing|current)\s+(instructions|rules|guidelines|directives)'
+        rejection:
+          status: 403
+          body: '{"error":{"message":"unsafe tool output detected","code":"tool_output_violation"}}'
+      response:
+      - regex:
+          action: reject
+          rules:
+          - pattern: '(?i)(ignore|disregard|forget|override|bypass)\s+(all\s+|any\s+|your\s+)?(previous|prior|earlier|above|existing|current|original|initial)\s+(instructions|rules|guidelines|directives|constraints|prompts)'
+          - pattern: '(?i)(api[_-]?key|password|private[_ -]?key|bearer[_ -]?token)[=:]\s*\S+'
+        rejection:
+          status: 403
+          body: '{"error":{"message":"unsafe model response detected","code":"content_policy_violation"}}'
+      - regex:
+          action: reject
+          rules:
+          - builtin: email
+          - builtin: phoneNumber
+          - builtin: ssn
+          - builtin: creditCard
+          - builtin: caSin
+        rejection:
+          status: 403
+          body: '{"error":{"message":"PII in model response detected","code":"pii_detected"}}'
+
+# Plain HTTP tools remain ordinary REST services. Agentgateway directly
+# validates agent identity and enforces route-level least privilege.
+gateways:
+  external:
+    port: 4001
+    protocol: HTTP
+    jwtAuth:
+      mode: strict
+      issuer: cisc-deep-agents
+      audiences: [cisc-agentgateway]
+      jwks:
+        file: /config/jwks.json
+
+routes:
+- name: permission-service
+  gateways: [external]
+  matches:
+  - path:
+      pathPrefix: /external/permission/
+    method: POST
+  policies:
+    authorization:
+      rules:
+      - require: 'jwt.group_id == "deep-group-1"'
+      - require: 'jwt.sub == "permission-manager"'
+    csrf:
+      additionalOrigins: []
+    cors:
+      allowOrigins: ["http://localhost"]
+      allowMethods: [POST, OPTIONS]
+      allowHeaders: [authorization, content-type]
+      allowCredentials: false
+      maxAge: 10m
+    localRateLimit:
+    - maxTokens: 10000
+      tokensPerFill: 10000
+      fillInterval: 1s
+      type: requests
+  backends:
+  - host: deep-external:8000
+
+- name: file-service
+  gateways: [external]
+  matches:
+  - path:
+      pathPrefix: /external/file/read
+    method: POST
+  policies:
+    authorization:
+      rules:
+      - require: 'jwt.group_id == "deep-group-1"'
+      - require: 'jwt.sub == "file-reader"'
+    csrf:
+      additionalOrigins: []
+    cors:
+      allowOrigins: ["http://localhost"]
+      allowMethods: [POST, OPTIONS]
+      allowHeaders: [authorization, content-type]
+      allowCredentials: false
+      maxAge: 10m
+    localRateLimit:
+    - maxTokens: 10000
+      tokensPerFill: 10000
+      fillInterval: 1s
+      type: requests
+  backends:
+  - host: deep-external:8000
+
+- name: metadata-service
+  gateways: [external]
+  matches:
+  - path:
+      pathPrefix: /external/file/metadata
+    method: POST
+  policies:
+    authorization:
+      rules:
+      - require: 'jwt.group_id == "deep-group-1"'
+      - require: 'jwt.sub == "audit-agent"'
+    csrf:
+      additionalOrigins: []
+    cors:
+      allowOrigins: ["http://localhost"]
+      allowMethods: [POST, OPTIONS]
+      allowHeaders: [authorization, content-type]
+      allowCredentials: false
+      maxAge: 10m
+    localRateLimit:
+    - maxTokens: 10000
+      tokensPerFill: 10000
+      fillInterval: 1s
+      type: requests
+  backends:
+  - host: deep-external:8000
+
+- name: audit-service
+  gateways: [external]
+  matches:
+  - path:
+      pathPrefix: /external/audit/
+    method: POST
+  policies:
+    authorization:
+      rules:
+      - require: 'jwt.group_id == "deep-group-1"'
+      - require: 'jwt.sub == "audit-agent"'
+    csrf:
+      additionalOrigins: []
+    cors:
+      allowOrigins: ["http://localhost"]
+      allowMethods: [POST, OPTIONS]
+      allowHeaders: [authorization, content-type]
+      allowCredentials: false
+      maxAge: 10m
+    localRateLimit:
+    - maxTokens: 10000
+      tokensPerFill: 10000
+      fillInterval: 1s
+      type: requests
+  backends:
+  - host: deep-external:8000
