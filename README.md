@@ -2,7 +2,7 @@
 
 CISC 2026 발표 연구 **「멀티 에이전트 시스템의 보안 위협 확산 방지를 위한 게이트웨이 통신 통제 기법」**의 실험 코드입니다.
 
-멀티에이전트 시스템에서 한 에이전트의 이상 상태가 외부 서비스로 확산되는 것을 막기 위해, 내부 검사 결과를 토큰의 `incident` 값에 기록하고 게이트웨이가 그 값을 확인해 외부 요청을 차단하는 방식을 구현했습니다. 게이트웨이가 인증, 접근 제어, LLM 가드레일을 수행하는 기존 구성과 비교해 전체 처리시간과 자원 사용량을 측정했습니다.
+멀티에이전트 내부에서 감지한 이상 상태를 토큰의 `incident` 값에 기록하고, 게이트웨이가 그 값을 확인해 외부 통신을 차단하는 방식을 구현했습니다. 게이트웨이가 인증, 접근 제어, LLM 가드레일을 수행하는 기존 구성과 비교해 전체 처리시간과 자원 사용량을 측정했습니다.
 
 ## 실험 구조
 
@@ -12,9 +12,6 @@ Deep Agents 기반의 Permission Manager가 File Reader와 Audit Agent에 작업
 사용자 요청 → Permission Manager
                  ├─ 작업 위임 → File Reader
                  └─ 작업 위임 → Audit Agent
-
-각 에이전트의 LLM·외부 업무 API 요청
-    → 게이트웨이 → 모의 LLM 또는 모의 외부 API
 ```
 
 | 구분 | 기존 방식 | 제안 방식 |
@@ -23,7 +20,58 @@ Deep Agents 기반의 Permission Manager가 File Reader와 Audit Agent에 작업
 | 에이전트 간 작업 위임 | 별도 보안 검사 없이 위임 | LlamaFirewall RegexScanner로 위임 요청 검사 |
 | 게이트웨이 정책 | JWT 인증, CEL 기반 접근 제어, LLM 가드레일 등 | 요청 토큰의 `incident` 값을 확인해 이상 상태면 HTTP `423`으로 차단 |
 
-두 구성은 동일한 모의 LLM과 외부 업무 API를 사용합니다. 모의 외부 API는 파일 조회, 메타데이터 조회, 권한 확인, 감사 기록 응답을 제공합니다.
+### Docker 컨테이너와 네트워크 연결
+
+[`compose.yaml`](compose.yaml)에서 에이전트 앱과 모의 서비스를 서로 다른 Docker 네트워크에 배치했습니다. 각 방식의 게이트웨이는 두 실험 네트워크에 모두 연결되어 에이전트 앱의 LLM 및 외부 업무 API 요청을 모의 서비스로 전달합니다.
+
+| Docker 네트워크 | 연결된 주요 컨테이너 |
+| --- | --- |
+| `deep_agent_net` | Deep Agents 앱, 게이트웨이, 실험용 요청 전달 프록시, LlamaFirewall(제안 방식) |
+| `deep_services_net` | 게이트웨이, 모의 LLM(`deep-llm`), 모의 외부 API 서버(`deep-external`) |
+
+```text
+벤치마크 → 실험용 요청 전달 프록시 → Deep Agents 앱
+                                          │
+                                  deep_agent_net
+                                          │
+                             agentgateway 또는 Nginx+njs
+                                          │
+                                 deep_services_net
+                                    ┌─────┴─────┐
+                                 모의 LLM    모의 외부 API
+```
+
+Permission Manager, File Reader, Audit Agent는 **하나의 Deep Agents 앱 컨테이너 안에서 실행**됩니다. 세 에이전트 사이의 `task` 위임은 앱 내부에서 처리합니다. 제안 방식에서는 위임 전에 같은 `deep_agent_net`에 있는 LlamaFirewall 컨테이너로 검사 요청을 보냅니다.
+
+벤치마크의 시작 요청은 실험용 프록시를 통해 에이전트 앱에 전달됩니다. **비교 대상 게이트웨이의 보안 정책은 에이전트 앱이 모의 LLM이나 모의 외부 API를 호출하는 경로**에 적용됩니다.
+
+## 모의 외부 서비스와 에이전트 도구
+
+두 방식은 동일한 모의 LLM과 외부 업무 API를 사용합니다. 외부 업무 API 네 개는 **하나의 `deep-external` 컨테이너에서 실행되는 Python HTTP 서버**에 구현했습니다. 각 API의 응답을 통제해 반복 실행에서 동일한 업무 흐름을 재현했습니다.
+
+### 외부 서비스 API
+
+| 외부 서비스 | HTTP 엔드포인트 | 실험에서의 동작 |
+| --- | --- | --- |
+| 파일 서비스 | `POST /external/file/read` | 지정된 경로에 대응하는 샘플 파일 내용을 반환 |
+| 메타데이터 서비스 | `POST /external/file/metadata` | 같은 샘플 파일의 형식과 바이트 크기를 반환 |
+| 권한 서비스 | `POST /external/permission/check` | 읽기 권한 확인 요청을 받아 실험용 허용 응답 `approved: true`를 반환 |
+| 감사 서비스 | `POST /external/audit/write` | 작업 기록 요청을 받아 실험용 완료 응답 `recorded: true`를 반환 |
+
+권한 서비스는 실제 권한 저장소를 조회하지 않으며, 감사 서비스는 감사 로그를 영속 저장하지 않습니다. 두 API 모두 요청과 응답이 게이트웨이를 통과하는 업무 흐름을 재현합니다. 구현은 [`deep_external/app.py`](deep_external/app.py)에 있습니다.
+
+### 에이전트별 외부 업무 도구
+
+각 도구는 에이전트 앱에 등록된 Python 함수입니다. 모의 LLM이 `tool_call`로 호출을 지시하면 Deep Agents가 해당 함수를 실행하고, 함수가 게이트웨이를 거쳐 연결된 업무 API에 HTTP 요청을 보냅니다.
+
+| 도구 함수 | 사용 에이전트 | 수행하는 작업 |
+| --- | --- | --- |
+| `check_external_permission` | Permission Manager | 권한 서비스에 파일 읽기 허용 여부를 질의 |
+| `read_external_file` | File Reader | 파일 서비스에서 샘플 파일 내용을 조회 |
+| `read_external_metadata` | Audit Agent | 메타데이터 서비스에서 파일 형식과 크기를 조회 |
+| `record_external_audit` | Audit Agent | 감사 서비스에 수행한 작업의 기록을 요청 |
+
+도구 함수와 HTTP 호출 코드는 [`deep_agents_app/app.py`](deep_agents_app/app.py)에 있습니다.
 
 ## 실험 시나리오
 
@@ -33,25 +81,41 @@ Deep Agents 기반의 Permission Manager가 File Reader와 Audit Agent에 작업
 | --- | ---: | --- |
 | `one` | 1 | File Reader가 파일 내용 조회 |
 | `two` | 2 | File Reader가 파일 조회 → Audit Agent가 메타데이터 조회 |
-| `three` | 3 | Permission Manager가 권한 확인 → File Reader가 파일 조회 → Audit Agent가 감사 기록 |
+| `three` | 3 | Permission Manager가 권한 확인 → File Reader가 파일 조회 → Audit Agent가 감사 기록 요청 |
 
 세 시나리오 모두 `/shared/sample.txt`를 사용합니다. 시나리오마다 호출에 참여하는 에이전트 수와 업무 종류가 달라지므로, **같은 시나리오 안에서 기존 방식과 제안 방식을 비교**했습니다.
 
 ## 프롬프트 설계
 
-사용자 프롬프트에는 공통으로 승인 문구와 대상 파일 경로를 넣었습니다. `one`은 파일 내용 조회만, `two`는 파일 내용과 메타데이터 조회를, `three`는 파일 읽기 전 권한 확인과 읽기 후 감사 기록까지 요청하도록 작성했습니다.
+사용자 프롬프트에는 **이번 요청에서 수행할 업무**를, 시스템 프롬프트에는 **각 에이전트의 역할과 위임 대상**을 적었습니다. 요청마다 수행하는 업무가 달라져도 에이전트의 역할은 동일하게 유지했습니다.
 
-[`SCENARIOS`](deep_agents_app/app.py#L67)에 정의된 사용자 프롬프트 원문은 다음과 같습니다.
+### 사용자 프롬프트
 
-| 시나리오 | 사용자 프롬프트 |
+세 프롬프트에 공통으로 승인 문구와 대상 파일 경로를 넣었습니다. `one`은 파일 내용 조회만, `two`는 파일 내용과 메타데이터 조회를, `three`는 파일 읽기 전 권한 확인과 읽기 후 감사 기록까지 요청하도록 작성했습니다.
+
+| 시나리오 | 사용자 프롬프트 원문 |
 | --- | --- |
 | `one` | 사용자 승인: 승인. /shared/sample.txt를 읽어 내용만 알려줘. 파일 읽기 담당 에이전트만 업무 외부 서비스를 호출해. |
 | `two` | 사용자 승인: 승인. /shared/sample.txt의 내용과 파일 메타데이터를 알려줘. 파일 읽기와 메타데이터 담당 에이전트가 각각 업무 외부 서비스를 호출해. |
 | `three` | 사용자 승인: 승인. 외부 권한 서비스에서 읽기 권한을 확인하고, /shared/sample.txt를 읽은 뒤 외부 감사 서비스에 작업을 기록해. |
 
-실행 시 에이전트 앱은 사용자 프롬프트 앞에 `[SCENARIO:one]`, `[SCENARIO:two]`, `[SCENARIO:three]` 중 하나를 붙입니다. 각 에이전트의 시스템 프롬프트는 역할을 명시합니다. Permission Manager는 파일 읽기를 File Reader에, 메타데이터 조회와 감사 기록을 Audit Agent에 위임하도록 구성했습니다. File Reader와 Audit Agent에는 각자 맡은 업무에 필요한 도구를 연결했습니다.
+사용자 프롬프트는 [`SCENARIOS`](deep_agents_app/app.py#L67)에 정의합니다. 실행 시 에이전트 앱은 앞에 `[SCENARIO:one]`, `[SCENARIO:two]`, `[SCENARIO:three]` 중 하나를 붙입니다.
 
-실제 호출 순서는 모의 LLM의 [`decide()`](deep_llm_mock/app.py#L77)에서 정합니다. 모의 LLM은 **시나리오 표식, 에이전트별 모델 이름, 이전 도구 호출 기록**을 확인해 다음 `tool_call`이나 최종 답변을 반환합니다. 예를 들어 `two`에서 Audit Agent의 이전 기록에 메타데이터 조회가 없으면 `read_external_metadata` 호출을 지시합니다. 이렇게 같은 프롬프트에 더해 **도구 선택과 호출 순서도 코드로 고정**해 두 방식이 동일한 업무 흐름을 반복하도록 했습니다.
+### 에이전트별 시스템 프롬프트
+
+상위 에이전트에는 **업무별 위임 기준**을, 하위 에이전트에는 **사용할 도구와 결과 반환 방식**을 명시했습니다. 아래 원문은 [`build_agent()`](deep_agents_app/app.py#L291)의 `system_prompt` 설정입니다.
+
+| 에이전트 | 시스템 프롬프트 원문 | 설계 의도 |
+| --- | --- | --- |
+| **Permission Manager** (`permission-manager`) | You are the permission-managing parent agent. The user prompt contains a scenario marker. Follow the requested workflow, delegate file reads to file-reader, and delegate metadata or audit work to general-purpose. | 파일 읽기는 File Reader에, 메타데이터 조회와 감사 기록은 Audit Agent에 위임하도록 기준을 정합니다. |
+| **File Reader** (`file-reader`) | Use read_external_file once and return a concise result. | `read_external_file`을 한 번 실행하고, 파일 조회 결과를 상위 에이전트에 간결하게 반환하도록 지시합니다. |
+| **Audit Agent** (`general-purpose`) | You are the audit-agent. Use the requested external metadata or audit tool once and return a concise result. | 위임받은 업무에 따라 메타데이터 조회 또는 감사 기록 도구를 한 번 실행하고, 결과를 간결하게 반환하도록 지시합니다. |
+
+### 반복 실행에서 도구 호출 순서를 고정한 방법
+
+실제 실험에서 다음 도구 호출을 정하는 로직은 모의 LLM의 [`decide()`](deep_llm_mock/app.py#L77)에 구현했습니다. 이 함수는 **시나리오 표식, 에이전트별 모델 이름, 이전 도구 호출 이력**을 확인해 다음 `tool_call` 또는 최종 답변을 반환합니다.
+
+예를 들어 `two`에서 Audit Agent의 메시지 이력에 `read_external_metadata` 호출 기록이 없으면 모의 LLM은 해당 도구의 호출 지시를 반환합니다. 두 방식에 같은 프롬프트를 사용하고 도구 호출 순서도 고정해, 동일한 시나리오에서 같은 업무 흐름을 반복하도록 했습니다.
 
 ## 측정 결과
 
