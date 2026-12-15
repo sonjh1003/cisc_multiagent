@@ -1,5 +1,5 @@
 # 멀티에이전트 게이트웨이 통신 통제 실험
-![Uploading image.png…]()
+<img width="1774" height="564" alt="게이트웨이 아키텍처" src="https://github.com/user-attachments/assets/d67fefc8-dcd6-4082-b766-51a6c892eef9" />
 
 CISC 2026 발표 연구 **「멀티 에이전트 시스템의 보안 위협 확산 방지를 위한 게이트웨이 통신 통제 기법」**의 실험 코드입니다.
 
